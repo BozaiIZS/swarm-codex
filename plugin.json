@@ -1,0 +1,7 @@
+{
+  "name": "swarm-codex",
+  "displayName": "swarm-codex",
+  "version": "1.0.0",
+  "description": "复刻 Swarm 的 Antigravity ↔ Codex 协作插件：内置显式触发的瘦身纯 HTTP 委派 Skill 与右侧实时协作看板。",
+  "logo": "assets/logo.svg"
+}
