@@ -20,21 +20,21 @@ description: >-
 每次准备调用时核对以下三项。对用户尚未确认的选项，**先给出推荐并请用户确认**。多成员批次可一次确认全部成员的配置。
 
 1. **会话模式**。默认推荐 `--ephemeral true`。Codex 无痕会话仍同步到当前对话的看板。确需续聊时用 `--ephemeral false`，从输出保存 `SESSION_ID`，后续传 `--session-id <UUID>`。
-2. **模型与路由**。推荐官方路由 `gpt-6.2-sol`，并带上 `--no-fallback`。只有用户明确允许聚合路由时，才可以将 `ccs-1for-codex/gpt-6.2-sol` 作为已确认的模型，或允许主路由失败后自动切换。
+2. **模型与路由**。若本机存在 CC Switch，默认推荐官方路由 `gpt-6.2-sol` 并带上 `--no-fallback`（仅在用户明确允许聚合路由时使用 `ccs-1for-codex/gpt-6.2-sol` 或允许兜底）；若为普通 Codex CLI 环境，可省略 `--model`（沿用用户 `~/.codex/config.toml` 默认模型）或显式指定用户账号支持的模型，无需修改插件脚本。
 3. **思考等级**。按任务选 `low`、`medium`、`high`、`xhigh`、`max` 或 `ultra`。聚合路由最高 `max`。
 
 ## 3. 单任务 1v1
 
-执行器通过本机原生 `codex.exe` 和插件配置的纯 HTTP Responses 路由工作，自动附加 `--ignore-user-config --disable apps --disable memories` 和 `supports_websockets=false`。宿主的 Codex 配置由原配置管理。实时状态、进度、日志、交付和异议写入当前对话的 `.system_generated/codex_collab/`，其中 `state.json` 用于兼容原 1v1 记录。
+执行器会自动探测运行环境并调用本机 `codex`（Windows 下自动查找 `codex.exe`）：当本机存在 CC Switch（`~/.codex/cc-switch-model-catalog.json`）或设置了 `SWARM_CODEX_BASE_URL` 时，自动走纯 HTTP Responses 瘦身路由（附加 `--ignore-user-config --disable apps --disable memories` 与 `supports_websockets=false`）；否则自动沿用用户自己的 Codex CLI 配置与默认模型（亦可通过 `SWARM_CODEX_USE_USER_CONFIG=1` 强制沿用）。实时状态、进度、日志、交付和异议写入当前对话的 `.system_generated/codex_collab/`，其中 `state.json` 用于兼容原 1v1 记录。
 
-PowerShell 7 模板中的路径、权限、模型和档位按已确认的任务替换。对话 ID 默认取宿主的 `ANTIGRAVITY_CONVERSATION_ID`，需要明确指定时传 `--conv-id <对话 ID>`。
+命令模板中的路径、权限、模型和档位按已确认的任务替换（macOS/Linux 脚本目录为 `~/.gemini/config/plugins/swarm-codex/scripts`）。对话 ID 默认取宿主的 `ANTIGRAVITY_CONVERSATION_ID`，需要明确指定时传 `--conv-id <对话 ID>`。
 
 ```powershell
-$codexScripts = (Join-Path $HOME '.gemini\config\plugins\swarm-codex\scripts')
+$codexScripts = Join-Path $HOME '.gemini\config\plugins\swarm-codex\scripts'
 $codexWorkspace = '<已授权工作区绝对路径>'
 @'
 <任务目标、交付物、修改范围、全部用户硬约束与异议反馈要求>
-'@ | node "$codexScripts/run-codex.mjs" --title "<任务短标题>" --model gpt-6.2-sol --effort medium --sandbox read-only --cwd $codexWorkspace --ephemeral true --no-fallback
+'@ | node "$codexScripts/run-codex.mjs" --title "<任务短标题>" --effort medium --sandbox read-only --cwd $codexWorkspace --ephemeral true --no-fallback
 ```
 
 获准持久化时，首次把 `--ephemeral true` 改为 `--ephemeral false`。续聊时复用原来的工作区和授权，按下例传入会话 ID。

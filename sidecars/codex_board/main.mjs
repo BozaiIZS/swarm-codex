@@ -61,18 +61,36 @@ function formatMemberModel(m) {
   return `${model}${effort ? ` (${effort})` : ''}${fb}`;
 }
 
-// 将 codex_collab 的消息转为原版 Swarm 消息结构
-function toSwarmMessages(rawMessages) {
-  return (rawMessages || []).map((m, idx) => {
+// 将 codex_collab 的消息转为原版 Swarm 消息结构，并为已完成成员的最后一条非控制消息补全 [done]
+function toSwarmMessages(rawMessages, rawMembers = {}) {
+  const list = rawMessages || [];
+  const lastDoneIdx = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    const agent = m.agent || 'coordinator';
+    const member = rawMembers[agent];
+    if (member && member.role !== 'coordinator' && member.status === 'done' && m.kind !== 'control') {
+      lastDoneIdx.set(agent, i);
+    }
+  }
+  const doneIndices = new Set(lastDoneIdx.values());
+
+  return list.map((m, idx) => {
     const seq = Number(m.seq) || (idx + 1);
     const ts = typeof m.time === 'number'
       ? new Date(m.time).toISOString()
       : (m.time ? String(m.time) : new Date().toISOString());
-    const prefix = m.kind === 'objection' ? '**[Codex 异议 / 建议]**\n' : '';
+    let body = String(m.text || '');
+    if (m.kind === 'objection') {
+      body = `**[Codex 异议 / 建议]**\n${body}`;
+    }
+    if (doneIndices.has(idx) && !/^\s*(?:\*\*|\*|`|_)?\[done\]/i.test(body)) {
+      body = `[done] ${body}`;
+    }
     return {
       seq,
       agent: m.agent || 'coordinator',
-      text: `${prefix}${m.text || ''}`,
+      text: body,
       time: ts,
       control: m.kind === 'control',
     };
@@ -95,10 +113,12 @@ export function buildCodexSwarmSnapshot(appData, convId) {
   // 构造原版 roster 供 computeDerivedBoard 计算提及关系、发帖统计与边列表
   const rosterMembers = {};
   for (const [name, m] of memberEntries) {
+    const role = roleOf(name, m);
     rosterMembers[name] = {
-      conversation_id: m.sessionId || m.currentTaskId || '',
+      // 仅 coordinator 绑定当前 Antigravity 对话 ID，Codex Worker 置空以免前端点击误跳不存在的对话
+      conversation_id: role === 'coordinator' ? convId : '',
       model: formatMemberModel(m),
-      role: roleOf(name, m),
+      role,
       wake_mode: m.ephemeral ? 'ephemeral' : 'resume',
       killed: m.status === 'killed',
       workspace_mode: m.worktree ? 'worktree' : (m.sandbox || ''),
@@ -107,7 +127,7 @@ export function buildCodexSwarmSnapshot(appData, convId) {
   }
   const roster = { title: snap.title || 'swarm-codex', members: rosterMembers };
   const names = Object.keys(rosterMembers);
-  const swarmMsgs = toSwarmMessages(rawMsgs);
+  const swarmMsgs = toSwarmMessages(rawMsgs, snap.members);
   const boardKey = `${snap.updatedAt || 0}:${swarmMsgs.length}:${names.join(',')}`;
 
   const derived = computeDerivedBoard(
@@ -128,11 +148,12 @@ export function buildCodexSwarmSnapshot(appData, convId) {
     const failed = m.status === 'failed';
     const failure = failed ? { kind: 'error', text: m.error || '执行失败' } : null;
     const postStats = posts.get(name) || { posts: 0, lastPostSeq: 0, lastPostTime: '', lastPostTs: null };
+    const role = roleOf(name, m);
     return {
       name,
-      conversation_id: m.sessionId || m.currentTaskId || '',
+      conversation_id: role === 'coordinator' ? convId : '',
       model: formatMemberModel(m),
-      role: roleOf(name, m),
+      role,
       wake_mode: m.ephemeral ? 'ephemeral' : 'resume',
       status: mapMemberStatus(m),
       wait_since: 0,
@@ -166,7 +187,7 @@ export function buildCodexSwarmSnapshot(appData, convId) {
       id: `sys-${m.name}-error`,
       kind: 'error',
       member: m.name,
-      conversation_id: m.conversation_id,
+      conversation_id: '',
       text: `${m.name}: ${m.failure.text}`,
       detail: m.failure.text,
     }));
@@ -299,7 +320,7 @@ export function registerSwarmCodex(app, Response, appData = appDataDir()) {
       0,
       { title: raw.title || '', members: rosterMembers },
       Object.keys(rosterMembers),
-      toSwarmMessages(raw.messages),
+      toSwarmMessages(raw.messages, raw.members),
       null,
       { roleOf, isRoleWorker, boardTimeMs, channelAddressees: () => null, appendPostedFrames: null, maxPostedFrames: 0 }
     );

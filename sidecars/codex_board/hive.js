@@ -327,7 +327,8 @@
       seenWs.add(w.id);
       const s = stOf(w);
       all.push(s);
-      if(s==='running' || s==='blocked') runningWs.push({w, st:s});
+      // 已失败终止的任务不列入“正在运行”，仅保留在进度统计与“卡住”区
+      if(s==='running' || (s==='blocked' && w.rawState!=='failed')) runningWs.push({w, st:s});
       else if(s==='done') doneWs.push(w);
       else queuedWs.push(w);
     };
@@ -338,14 +339,14 @@
       const you = att.filter(openYou), asks = [...you, ...att.filter(openAsk)], issues = att.filter(openIssue);
       const n = {done:0, running:0, blocked:0, queued:0}; ws.forEach(w=>{ n[stOf(w)]++; });
       const waiters = new Set([...(asks.some(openAsk) ? ['coordinator'] : []), ...ws.map(waiterOf).filter(Boolean)]);
-      const state = you.length ? 'needs' : (waiters.size || n.blocked) ? 'waiting' : issues.length ? 'stuck' : (n.running ? 'running' : (n.queued && !n.done ? 'queued' : (n.queued ? 'running' : 'done')));
+      const state = you.length ? 'needs' : waiters.size ? 'waiting' : (issues.length || n.blocked) ? 'stuck' : (n.running ? 'running' : (n.queued && !n.done ? 'queued' : (n.queued ? 'running' : 'done')));
       return {t, ws, asks, issues, n, state, waiters};
     }).filter(r=>r.ws.length || r.asks.length || r.issues.length);
     // Tasks no thread lists, built before the loose asks below so an ask can
     // join its worker's task here too.
     const rest = sc.workstreams.filter(w=>!used.has(w.id) && (!who || w.owners.includes(who)));
     if(rest.length){ const n={done:0,running:0,blocked:0,queued:0}; rest.forEach(w=>{ collectWs(w); n[stOf(w)]++; }); const waiters=new Set(rest.map(waiterOf).filter(Boolean));
-      rows.push({t:{id:'t-other', title: TM.threads.length ? 'Other' : 'Tasks', goal:'', now:''}, ws:rest, asks:[], issues:[], waiters, n, state: (waiters.size || n.blocked) ? 'waiting' : n.running ? 'running' : (n.queued ? 'queued' : 'done')}); }
+      rows.push({t:{id:'t-other', title: TM.threads.length ? 'Other' : 'Tasks', goal:'', now:''}, ws:rest, asks:[], issues:[], waiters, n, state: waiters.size ? 'waiting' : n.blocked ? 'stuck' : n.running ? 'running' : (n.queued ? 'queued' : 'done')}); }
     // Asks no thread lists (system alerts included) still need to be seen.
     const listed = new Set(TM.threads.flatMap(t=>t.attention||[]));
     const loose = sc.attention.filter(a=>!a.id || !listed.has(a.id)).filter(a=>!who || a.from===who);
@@ -657,7 +658,7 @@
       const stOf = w => { if(w.state!=='done' && w.state!=='blocked'){ const m=sc.members[w.owners[0]]; if(m && m.status==='waiting_on') return 'blocked'; } return TSTATE[w.state]||'queued'; };
       const tot = {done:0, running:0, blocked:0, queued:0};
       const run = [], done = [], queued = [];
-      sc.workstreams.filter(w=>!who || w.owners.includes(who)).forEach(w=>{ const st=stOf(w); tot[st]++; if(st==='running'||st==='blocked') run.push({w, st}); else if(st==='done') done.push(w); else queued.push(w); });
+      sc.workstreams.filter(w=>!who || w.owners.includes(who)).forEach(w=>{ const st=stOf(w); tot[st]++; if(st==='running'||(st==='blocked'&&w.rawState!=='failed')) run.push({w, st}); else if(st==='done') done.push(w); else queued.push(w); });
       const toItem = a=>({id:a.id||('ask-'+a.seq), title:a.title, full:a.full, line:a.why, owner:a.from, owners:[a.from]});
       const needs = mine(you.map(toItem)), waiting = mine(hot.map(toItem)), stuck = mine(issues.map(toItem));
       const waits = new Map(); const bump = n => waits.set(n, (waits.get(n)||0)+1);
@@ -1035,9 +1036,10 @@
     let workstreams = (Array.isArray(vj.workstreams)?vj.workstreams:[]).filter(w=>w&&w.title).map((w,i)=>{ const seqs=(Array.isArray(w.refs)?w.refs:[]).map(r=>r&&r.seq).filter(Boolean); const rawState0=STATES.includes(w.state)?w.state:'active'; const rawState=(finished && rawState0!=='failed') ? 'done' : rawState0;
       return { id:w.id||('w'+i), title:String(w.title).slice(0,120), owners:(Array.isArray(w.owners)?w.owners:[]).filter(o=>byName.has(o)&&!isRole(o)).map(key), state: rawState==='failed'?'blocked':rawState, rawState, progress:parseProg(w), note:String(w.note||'').slice(0,200), seq: seqs.length?Math.max(...seqs):head }; });
     workstreams.forEach(w=>{ if(!w.owners.length) w.owners=['coordinator']; });
-    const fallbackState = (x, lp) => x.killed ? 'done' : x.status==='waiting_on' ? 'blocked' :
+    // 失败或存在系统异常的成员归为 failed（state 映射为 blocked），避免落入 review（审核中）
+    const fallbackState = (x, lp) => x.killed ? 'done' : x.issue ? 'failed' : x.status==='waiting_on' ? 'blocked' :
         (x.status==='working' || x.status==='needs_you') ? 'active' : lp ? ((finished || isDonePost(lp)) ? 'done' : 'review') : 'queued';
-    if(!workstreams.length) workstreams = team.filter(m=>m.role!=='coordinator').map(m=>{ const n=key(m.name); const lp=lastPostBy(n); const st=fallbackState(members[n], lp); return {id:n, title: (typeof planTasks[m.name]==='string' && planTasks[m.name].trim()) ? String(planTasks[m.name]).slice(0,120) : (members[n].title||'Task'), owners:[n], state: st, rawState: st, blocked_on: members[n].waiting_on||null, note: members[n].now, seq: lp?lp.s:head}; });
+    if(!workstreams.length) workstreams = team.filter(m=>m.role!=='coordinator').map(m=>{ const n=key(m.name); const lp=lastPostBy(n); const rawSt=fallbackState(members[n], lp); const st=rawSt==='failed'?'blocked':rawSt; return {id:n, title: (typeof planTasks[m.name]==='string' && planTasks[m.name].trim()) ? String(planTasks[m.name]).slice(0,120) : (members[n].title||'Task'), owners:[n], state: st, rawState: rawSt, blocked_on: members[n].waiting_on||null, note: members[n].now, seq: lp?lp.s:head}; });
     Object.entries(members).forEach(([n,x])=>{
       if(!x.system && n!=='coordinator' && !x.title){
         const ow = workstreams.filter(w=>w.owners.includes(n));

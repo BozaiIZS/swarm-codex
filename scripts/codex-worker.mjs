@@ -11,8 +11,36 @@ import {
   saveLegacy, saveRoster, timestamp, withStore, writeJson,
 } from './swarm-store.mjs';
 
-export const defaultModel = 'gpt-6.2-sol';
-export const fallbackModel = 'ccs-1for-codex/gpt-6.2-sol';
+// 自动探测本机运行环境：优先支持环境变量覆写，其次兼容 CC Switch，否则沿用用户原生 Codex CLI 配置
+export function runtimeConfig(env = process.env) {
+  const ccSwitchCatalog = join(homedir(), '.codex', 'cc-switch-model-catalog.json');
+  const forceUserConfig = ['1', 'true'].includes(String(env.SWARM_CODEX_USE_USER_CONFIG || '').toLowerCase());
+  const customBaseUrl = String(env.SWARM_CODEX_BASE_URL || '').trim();
+  const customCatalog = String(env.SWARM_CODEX_CATALOG || '').trim();
+  const hasCcSwitch = !forceUserConfig && existsSync(ccSwitchCatalog);
+  const useHttpOverride = !forceUserConfig && (Boolean(customBaseUrl) || hasCcSwitch);
+  const baseUrl = customBaseUrl || (hasCcSwitch ? 'http://127.0.0.1:15721/v1' : '');
+  const catalog = customCatalog || (hasCcSwitch ? ccSwitchCatalog : '');
+  const defaultModelValue = env.SWARM_CODEX_MODEL !== undefined
+    ? String(env.SWARM_CODEX_MODEL).trim()
+    : (hasCcSwitch ? 'gpt-6.2-sol' : '');
+  const fallbackModelValue = env.SWARM_CODEX_FALLBACK_MODEL !== undefined
+    ? String(env.SWARM_CODEX_FALLBACK_MODEL).trim()
+    : (hasCcSwitch ? 'ccs-1for-codex/gpt-6.2-sol' : '');
+  return {
+    forceUserConfig,
+    hasCcSwitch,
+    useHttpOverride,
+    baseUrl,
+    catalog,
+    defaultModel: defaultModelValue,
+    fallbackModel: fallbackModelValue,
+  };
+}
+
+const initialRuntime = runtimeConfig();
+export const defaultModel = initialRuntime.defaultModel;
+export const fallbackModel = initialRuntime.fallbackModel;
 const roles = new Set(['coder', 'reviewer', 'researcher', 'debugger', 'worker']);
 const maxLegacyLog = 150 * 1024;
 const exec = promisify(execFile);
@@ -50,9 +78,10 @@ export function workerOptions(values, single = false) {
   if (!roles.has(role)) throw new Error('无效的 --role');
   const sandbox = values.sandbox || 'read-only';
   if (!['read-only', 'workspace-write'].includes(sandbox)) throw new Error('无效的 --sandbox');
-  const model = values.model || defaultModel;
+  const runtime = runtimeConfig();
+  const model = values.model || runtime.defaultModel || 'default';
   const effort = values.effort || 'medium';
-  if (!/^[a-zA-Z0-9._/-]+$/.test(model) || !['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort)) {
+  if ((model !== 'default' && !/^[a-zA-Z0-9._/-]+$/.test(model)) || !['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort)) {
     throw new Error('无效的 --model 或 --effort');
   }
   const sessionId = values['session-id'] || '';
@@ -94,21 +123,28 @@ function codexExecutable() {
   return found;
 }
 
-export function codexArgs(opts, model, effort) {
-  const catalog = join(homedir(), '.codex', 'cc-switch-model-catalog.json');
-  const args = [
-    'exec', '--ignore-user-config', '--skip-git-repo-check', '--disable', 'apps', '--disable', 'memories',
-    '--json', '-s', opts.sandbox, '-C', opts.executionCwd || opts.cwd,
-    '-m', model, '-c', `model_reasoning_effort=${JSON.stringify(effort)}`,
-    '-c', `model_catalog_json=${JSON.stringify(catalog)}`,
-    '-c', 'model_provider="openai-http"',
-    '-c', 'model_providers.openai-http.name="OpenAI HTTP"',
-    '-c', 'model_providers.openai-http.base_url="http://127.0.0.1:15721/v1"',
-    '-c', 'model_providers.openai-http.wire_api="responses"',
-    '-c', 'model_providers.openai-http.requires_openai_auth=true',
-    '-c', 'model_providers.openai-http.supports_websockets=false',
-  ];
-  if (opts.sandbox === 'workspace-write') args.push('-c', 'windows.sandbox="elevated"');
+export function codexArgs(opts, model, effort, env = process.env) {
+  const runtime = runtimeConfig(env);
+  const args = ['exec'];
+  // 仅在启用 CC Switch 或自定义纯 HTTP 路由时注入隔离与 provider 覆盖参数
+  if (runtime.useHttpOverride) {
+    args.push('--ignore-user-config', '--disable', 'apps', '--disable', 'memories');
+  }
+  args.push('--skip-git-repo-check', '--json', '-s', opts.sandbox, '-C', opts.executionCwd || opts.cwd);
+  if (model && model !== 'default') args.push('-m', model);
+  if (effort && effort !== 'default') args.push('-c', `model_reasoning_effort=${JSON.stringify(effort)}`);
+  if (runtime.useHttpOverride) {
+    if (runtime.catalog) args.push('-c', `model_catalog_json=${JSON.stringify(runtime.catalog)}`);
+    args.push(
+      '-c', 'model_provider="openai-http"',
+      '-c', 'model_providers.openai-http.name="OpenAI HTTP"',
+      '-c', `model_providers.openai-http.base_url=${JSON.stringify(runtime.baseUrl)}`,
+      '-c', 'model_providers.openai-http.wire_api="responses"',
+      '-c', 'model_providers.openai-http.requires_openai_auth=true',
+      '-c', 'model_providers.openai-http.supports_websockets=false',
+    );
+  }
+  if (windows && opts.sandbox === 'workspace-write') args.push('-c', 'windows.sandbox="elevated"');
   if (opts.ephemeral && !opts.sessionId) args.push('--ephemeral');
   if (opts.nativeWorktree) args.push('--worktree');
   for (const dir of opts.addDirs) args.push('--add-dir', dir);
@@ -408,16 +444,18 @@ export async function runWorker(opts, prompt, { executable, launch = spawn } = {
     tokensUsed = result.tokensUsed ?? null;
     sessionId = result.sessionId || sessionId;
 
-    if (result.code !== 0 && !result.launchError && !cancel() && !opts.noFallback && opts.model === defaultModel &&
+    const runtime = runtimeConfig();
+    if (result.code !== 0 && !result.launchError && !cancel() && !opts.noFallback &&
+      runtime.fallbackModel && runtime.fallbackModel !== opts.model && opts.model === runtime.defaultModel &&
       (opts.sandbox !== 'workspace-write' || result.timedOut || result.transportFailure)) {
       const effort = opts.effort === 'ultra' ? 'max' : opts.effort;
-      const text = `@${member.name} 主路由失败，切换 ${fallbackModel}（${effort}）重试一次`;
-      const accepted = update({ effectiveModel: fallbackModel, effectiveEffort: effort, fallbackUsed: true,
+      const text = `@${member.name} 主路由失败，切换 ${runtime.fallbackModel}（${effort}）重试一次`;
+      const accepted = update({ effectiveModel: runtime.fallbackModel, effectiveEffort: effort, fallbackUsed: true,
         pid: null, status: 'waiting', lastActivity: '正在切换备用路由' }, { kind: 'control', text, meta: { status: 'waiting' } });
       if (accepted && !cancel()) {
         appendLog(`\n[备用路由] ${text}\n`);
         update({ status: 'working', lastActivity: '备用路由已启动' });
-        result = await attempt(fallbackModel, effort);
+        result = await attempt(runtime.fallbackModel, effort);
         if (result.tokensUsed != null) tokensUsed = (tokensUsed || 0) + result.tokensUsed;
         if (result.sessionId) sessionId = result.sessionId;
       }

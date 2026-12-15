@@ -1,7 +1,8 @@
 {
   "name": "swarm-codex",
   "displayName": "swarm-codex",
-  "version": "1.0.0",
-  "description": "复刻 Swarm 的 Antigravity ↔ Codex 协作插件：内置显式触发的瘦身纯 HTTP 委派 Skill 与右侧实时协作看板。",
+  "version": "1.1.0",
+  "description": "复刻 Swarm 的 Antigravity ↔ Codex 协作插件：内置显式触发的委派 Skill、单任务/多成员执行器与右侧实时协作看板，自动适配原生 Codex CLI 与 CC Switch 路由。",
+  "repository": "https://github.com/BozaiIZS/swarm-codex",
   "logo": "assets/logo.svg"
 }
